@@ -10,6 +10,7 @@ const RATE_LIMIT_WINDOW_MS = 60_000;
 const RATE_LIMIT_MAX_REQUESTS = 75;
 const RATE_LIMIT_MS = Math.ceil(RATE_LIMIT_WINDOW_MS / RATE_LIMIT_MAX_REQUESTS); // 75 req/min (~800ms spacing)
 const MAX_BATCH_SIZE = 10000;
+const MAX_ATTEMPTS = 3;
 
 const DB_PATH = process.env.SQLITE_PATH || path.join(__dirname, "data", "paylor.sqlite");
 fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
@@ -27,57 +28,55 @@ db.exec(`
     reference TEXT NOT NULL UNIQUE,
     channel_id TEXT,
     description TEXT NOT NULL,
-    callback_url TEXT,
     idempotency_key TEXT NOT NULL UNIQUE,
     status TEXT NOT NULL DEFAULT 'queued', -- queued | processing | sent | failed
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_run_at INTEGER NOT NULL DEFAULT 0,
     http_status INTEGER,
     response_json TEXT,
     error_message TEXT,
-    callback_status TEXT,
-    callback_payload TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
-    sent_at TEXT,
-    callback_received_at TEXT
+    sent_at TEXT
   );
 
-  CREATE INDEX IF NOT EXISTS idx_stk_jobs_status_id ON stk_jobs (status, id);
-
-  CREATE TABLE IF NOT EXISTS webhook_callbacks (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    reference TEXT,
-    status TEXT,
-    payload_json TEXT NOT NULL,
-    received_at TEXT NOT NULL DEFAULT (datetime('now'))
-  );
+  CREATE INDEX IF NOT EXISTS idx_stk_jobs_status_run_id ON stk_jobs (status, next_run_at, id);
 `);
 
 // Recover any jobs interrupted mid-flight before a restart
 const recovered = db.prepare(`
   UPDATE stk_jobs
-  SET status = 'queued'
+  SET status = 'queued', next_run_at = 0
   WHERE status = 'processing'
 `).run();
 
 const stmtInsertJob = db.prepare(`
   INSERT INTO stk_jobs (
-    phone, amount, reference, channel_id, description, callback_url, idempotency_key, status
-  ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued')
+    phone, amount, reference, channel_id, description, idempotency_key, status, next_run_at
+  ) VALUES (?, ?, ?, ?, ?, ?, 'queued', 0)
 `);
 
 const stmtClaimNextJob = db.prepare(`
   SELECT * FROM stk_jobs
   WHERE status = 'queued'
-  ORDER BY id ASC
+  ORDER BY next_run_at ASC, id ASC
   LIMIT 1
 `);
 
 const stmtMarkProcessing = db.prepare(`
-  UPDATE stk_jobs SET status = 'processing' WHERE id = ?
+  UPDATE stk_jobs
+  SET status = 'processing', attempts = attempts + 1
+  WHERE id = ?
 `);
 
 const stmtMarkSent = db.prepare(`
   UPDATE stk_jobs
   SET status = 'sent', http_status = ?, response_json = ?, error_message = NULL, sent_at = datetime('now')
+  WHERE id = ?
+`);
+
+const stmtRequeueWithBackoff = db.prepare(`
+  UPDATE stk_jobs
+  SET status = 'queued', next_run_at = ?, http_status = ?, response_json = ?, error_message = ?
   WHERE id = ?
 `);
 
@@ -96,29 +95,17 @@ const stmtStats = db.prepare(`
     SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END) AS queued,
     SUM(CASE WHEN status = 'processing' THEN 1 ELSE 0 END) AS processing,
     SUM(CASE WHEN status = 'sent' THEN 1 ELSE 0 END) AS sent,
-    SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
-    SUM(CASE WHEN callback_status IS NOT NULL THEN 1 ELSE 0 END) AS callbacks_matched
+    SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed
   FROM stk_jobs
 `);
 
 const stmtRecentJobs = db.prepare(`
   SELECT
-    id, phone, amount, reference, status, http_status, error_message,
-    callback_status, created_at, sent_at, callback_received_at
+    id, phone, amount, reference, status, attempts, http_status, error_message,
+    created_at, sent_at
   FROM stk_jobs
   ORDER BY id DESC
   LIMIT 200
-`);
-
-const stmtInsertCallback = db.prepare(`
-  INSERT INTO webhook_callbacks (reference, status, payload_json)
-  VALUES (?, ?, ?)
-`);
-
-const stmtMatchCallbackByRef = db.prepare(`
-  UPDATE stk_jobs
-  SET callback_status = ?, callback_payload = ?, callback_received_at = datetime('now')
-  WHERE reference = ?
 `);
 
 app.use(express.json({ limit: "2mb" }));
@@ -146,26 +133,29 @@ function normalizePhone(raw) {
   if (digits.startsWith("254") && digits.length === 12) {
     return digits;
   }
-  if ((digits.startsWith("7") || digits.startsWith("1")) && digits.length === 9) {
+  if ((digits.startsWith("7") || digits.length === 9 && digits.startsWith("1"))) {
     return "254" + digits;
   }
   return null;
 }
 
-function sanitizeCallbackUrl(rawUrl) {
-  if (!rawUrl) return undefined;
-  try {
-    const parsed = new URL(String(rawUrl).trim());
-    if (parsed.protocol === "https:") return parsed.toString();
-  } catch {
-    return undefined;
+function parseRetryAfterMs(headerVal) {
+  if (!headerVal) return 5000;
+  const seconds = Number(headerVal);
+  if (Number.isFinite(seconds) && seconds > 0) {
+    return Math.min(Math.ceil(seconds * 1000), 60_000);
   }
-  return undefined;
+  const dateMs = Date.parse(headerVal);
+  if (!Number.isNaN(dateMs)) {
+    return Math.min(Math.max(dateMs - Date.now(), 1000), 60_000);
+  }
+  return 5000;
 }
 
 const recentLogs = [];
 let isProcessing = false;
 let lastDispatchTime = 0;
+let pauseUntil = 0;
 
 function pushUiLog(entry) {
   recentLogs.unshift({
@@ -195,13 +185,25 @@ async function processQueue() {
 
   try {
     while (true) {
+      const nowBeforeClaim = Date.now();
+      if (pauseUntil > nowBeforeClaim) {
+        const pauseMs = pauseUntil - nowBeforeClaim;
+        logInfo(`Backoff active — pausing queue for ${pauseMs}ms`);
+        await sleep(pauseMs);
+      }
+
       const job = stmtClaimNextJob.get();
       if (!job) break;
+
+      if (job.next_run_at > Date.now()) {
+        const waitJobMs = job.next_run_at - Date.now();
+        await sleep(Math.min(waitJobMs, 2000));
+        continue;
+      }
 
       const elapsed = Date.now() - lastDispatchTime;
       const waitMs = Math.max(0, RATE_LIMIT_MS - elapsed);
       if (waitMs > 0) {
-        logInfo(`Rate limit active — waiting ${waitMs}ms before next STK push`);
         await sleep(waitMs);
       }
 
@@ -224,12 +226,6 @@ async function processQueue() {
         description: job.description || "Payment request",
       };
       if (job.channel_id) payload.channelId = job.channel_id;
-      if (job.callback_url) payload.callbackUrl = job.callback_url;
-
-      logInfo(`Sending STK push -> ${job.phone}`, {
-        reference: job.reference,
-        amount: job.amount,
-      });
 
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 15000);
@@ -260,16 +256,29 @@ async function processQueue() {
         const serialized = JSON.stringify(data).slice(0, 4000);
         const remaining = Math.max(0, getPendingCount() - 1);
 
-        if (!res.ok) {
+        if (res.status === 429) {
+          const retryMs = parseRetryAfterMs(res.headers.get("retry-after"));
+          pauseUntil = Date.now() + retryMs;
+          const errMsg = `HTTP 429 rate limited — backing off ${retryMs}ms`;
+          if (job.attempts < MAX_ATTEMPTS) {
+            stmtRequeueWithBackoff.run(Date.now() + retryMs, res.status, serialized, errMsg, job.id);
+          } else {
+            stmtMarkFailed.run(res.status, serialized, errMsg, job.id);
+          }
+          logError(`STK Push 429 for ${job.phone}; pausing ${retryMs}ms`, data);
+          pushUiLog({ status: "error", phone: job.phone, reference: job.reference, message: errMsg });
+        } else if (!res.ok) {
+          const isTransient = res.status >= 500 || res.status === 408;
           const errMsg = `HTTP ${res.status}: ${data.message || serialized}`;
-          stmtMarkFailed.run(res.status, serialized, errMsg, job.id);
-          logError(`STK Push FAILED for ${job.phone} (HTTP ${res.status})`, data);
-          pushUiLog({
-            status: "error",
-            phone: job.phone,
-            reference: job.reference,
-            message: errMsg,
-          });
+          if (isTransient && job.attempts < MAX_ATTEMPTS) {
+            const backoffMs = Math.min(2000 * 2 ** (job.attempts - 1), 15000);
+            stmtRequeueWithBackoff.run(Date.now() + backoffMs, res.status, serialized, errMsg, job.id);
+            logError(`Transient STK error for ${job.phone} (HTTP ${res.status}), retrying in ${backoffMs}ms`, data);
+          } else {
+            stmtMarkFailed.run(res.status, serialized, errMsg, job.id);
+            logError(`STK Push FAILED for ${job.phone} (HTTP ${res.status})`, data);
+            pushUiLog({ status: "error", phone: job.phone, reference: job.reference, message: errMsg });
+          }
         } else {
           stmtMarkSent.run(res.status, serialized, job.id);
           logInfo(`STK Push SENT to ${job.phone} (HTTP ${res.status})`, data);
@@ -282,14 +291,15 @@ async function processQueue() {
         }
       } catch (err) {
         const errMsg = `Network error: ${err.message}`;
-        stmtMarkFailed.run(null, null, errMsg, job.id);
-        logError(`Network error sending STK push to ${job.phone}`, err);
-        pushUiLog({
-          status: "error",
-          phone: job.phone,
-          reference: job.reference,
-          message: errMsg,
-        });
+        if (job.attempts < MAX_ATTEMPTS) {
+          const backoffMs = Math.min(2000 * 2 ** (job.attempts - 1), 15000);
+          stmtRequeueWithBackoff.run(Date.now() + backoffMs, null, null, errMsg, job.id);
+          logError(`Network error for ${job.phone}, retrying in ${backoffMs}ms`, err);
+        } else {
+          stmtMarkFailed.run(null, null, errMsg, job.id);
+          logError(`Network error sending STK push to ${job.phone}`, err);
+          pushUiLog({ status: "error", phone: job.phone, reference: job.reference, message: errMsg });
+        }
       } finally {
         clearTimeout(timeout);
         lastDispatchTime = Date.now();
@@ -311,7 +321,6 @@ function insertBatch(jobs) {
         j.reference,
         j.channelId || null,
         j.description,
-        j.callbackUrl || null,
         j.idempotencyKey
       );
     }
@@ -323,7 +332,7 @@ function insertBatch(jobs) {
 }
 
 app.post("/api/send", (req, res) => {
-  const { phones, amount, referencePrefix, channelId, description, callbackUrl } = req.body || {};
+  const { phones, amount, referencePrefix, channelId, description } = req.body || {};
 
   if (!Array.isArray(phones) || phones.length === 0) {
     return res.status(400).json({ error: "Provide at least one phone number." });
@@ -335,11 +344,6 @@ app.post("/api/send", (req, res) => {
   const parsedAmount = Number(amount);
   if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
     return res.status(400).json({ error: "Amount must be a positive number." });
-  }
-
-  const validCallback = sanitizeCallbackUrl(callbackUrl);
-  if (callbackUrl && !validCallback) {
-    return res.status(400).json({ error: "callbackUrl must be a valid https:// URL." });
   }
 
   const prefix =
@@ -375,7 +379,6 @@ app.post("/api/send", (req, res) => {
       reference: ref,
       channelId: String(channelId || process.env.PAYLOR_CHANNEL_ID || "").trim() || undefined,
       description: String(description || "Checkout payment").trim().slice(0, 120),
-      callbackUrl: validCallback,
       idempotencyKey: crypto.randomUUID(),
     });
     accepted.push(normalized);
@@ -415,56 +418,10 @@ app.get("/api/status", (req, res) => {
       processing: Number(stats.processing || 0),
       sent: Number(stats.sent || 0),
       failed: Number(stats.failed || 0),
-      callbacksMatched: Number(stats.callbacks_matched || 0),
     },
     jobs: stmtRecentJobs.all(),
     logs: recentLogs,
   });
-});
-
-app.post("/api/paylor-callback", (req, res) => {
-  const expectedToken = process.env.PAYLOR_WEBHOOK_SECRET;
-  if (expectedToken) {
-    const provided = req.get("x-webhook-secret") || req.query.token;
-    if (provided !== expectedToken) {
-      logError("Unauthorized Paylor webhook attempt");
-      return res.status(401).json({ error: "Unauthorized" });
-    }
-  }
-
-  const body = req.body || {};
-  const data = body.data && typeof body.data === "object" ? body.data : body;
-  const reference =
-    data.reference ||
-    body.reference ||
-    data.merchantReference ||
-    data.externalReference ||
-    null;
-  const status =
-    data.status ||
-    body.status ||
-    data.resultCode ||
-    body.event ||
-    "received";
-
-  const payloadJson = JSON.stringify(body).slice(0, 8000);
-  stmtInsertCallback.run(reference, String(status), payloadJson);
-
-  let matchedChanges = 0;
-  if (reference) {
-    const info = stmtMatchCallbackByRef.run(String(status), payloadJson, String(reference));
-    matchedChanges = Number(info.changes || 0);
-  }
-
-  logInfo("Received Paylor webhook callback", { reference, status, matchedChanges });
-  pushUiLog({
-    status: matchedChanges > 0 ? "success" : "info",
-    phone: data.phone || "-",
-    reference: reference || "-",
-    message: `Callback: ${status}${matchedChanges ? " (matched job)" : " (unmatched)"}`,
-  });
-
-  res.status(200).json({ received: true, matched: matchedChanges > 0 });
 });
 
 if (recovered.changes > 0) {
