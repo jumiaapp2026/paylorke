@@ -4,25 +4,30 @@ const crypto = require("crypto");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
-const RATE_LIMIT_MS = 3000; // 1 request every 3 seconds
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_MAX_REQUESTS = 75;
+const RATE_LIMIT_MS = Math.ceil(RATE_LIMIT_WINDOW_MS / RATE_LIMIT_MAX_REQUESTS); // 75 req/min (~800ms spacing)
+const MAX_BATCH_SIZE = 500;
 
-app.use(express.json());
+app.use(express.json({ limit: "256kb" }));
 app.use(express.static(path.join(__dirname, "public")));
 
-// Helper for timestamped Render logs
-function logInfo(msg, meta = "") {
+function logInfo(msg, meta = null) {
   const ts = new Date().toISOString();
   console.log(`[${ts}] [INFO] ${msg}`, meta ? JSON.stringify(meta) : "");
 }
 
-function logError(msg, err = "") {
+function logError(msg, err = null) {
   const ts = new Date().toISOString();
-  console.error(`[${ts}] [ERROR] ${msg}`, err ? JSON.stringify(err) : "");
+  const normalized =
+    err instanceof Error
+      ? { message: err.message, stack: err.stack }
+      : err;
+  console.error(`[${ts}] [ERROR] ${msg}`, normalized ? JSON.stringify(normalized) : "");
 }
 
-// Normalize Kenyan phone numbers to 2547XXXXXXXX or 2541XXXXXXXX
 function normalizePhone(raw) {
-  const digits = String(raw).replace(/\D/g, "");
+  const digits = String(raw ?? "").replace(/\D/g, "");
   if (digits.startsWith("0") && digits.length === 10) {
     return "254" + digits.slice(1);
   }
@@ -35,11 +40,21 @@ function normalizePhone(raw) {
   return null;
 }
 
-// In-memory queue & live status log for the UI
+function sanitizeCallbackUrl(rawUrl) {
+  if (!rawUrl) return undefined;
+  try {
+    const parsed = new URL(String(rawUrl).trim());
+    if (parsed.protocol === "https:") return parsed.toString();
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
 const queue = [];
 const recentLogs = [];
 let isProcessing = false;
-let lastRequestTime = 0;
+let lastDispatchTime = 0;
 
 function pushUiLog(entry) {
   recentLogs.unshift({
@@ -47,110 +62,141 @@ function pushUiLog(entry) {
     time: new Date().toLocaleTimeString("en-KE", { timeZone: "Africa/Nairobi" }),
     ...entry,
   });
-  if (recentLogs.length > 100) recentLogs.pop();
+  if (recentLogs.length > 200) recentLogs.pop();
 }
 
-async function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function processQueue() {
   if (isProcessing) return;
   isProcessing = true;
 
-  logInfo("Queue processor started", { pending: queue.length });
+  logInfo("Queue processor started", {
+    pending: queue.length,
+    rateLimitPerMinute: RATE_LIMIT_MAX_REQUESTS,
+    minSpacingMs: RATE_LIMIT_MS,
+  });
 
-  while (queue.length > 0) {
-    const now = Date.now();
-    const waitMs = Math.max(0, RATE_LIMIT_MS - (now - lastRequestTime));
-    if (waitMs > 0) {
-      logInfo(`Rate limit active — waiting ${waitMs}ms before next STK push`);
-      await sleep(waitMs);
-    }
+  try {
+    while (queue.length > 0) {
+      const elapsed = Date.now() - lastDispatchTime;
+      const waitMs = Math.max(0, RATE_LIMIT_MS - elapsed);
+      if (waitMs > 0) {
+        logInfo(`Rate limit active — waiting ${waitMs}ms before next STK push`);
+        await sleep(waitMs);
+      }
 
-    const job = queue.shift();
-    lastRequestTime = Date.now();
+      const job = queue.shift();
+      const apiKey = process.env.PAYLOR_API_KEY;
 
-    const apiKey = process.env.PAYLOR_API_KEY;
-    if (!apiKey) {
-      const errMsg = "Missing PAYLOR_API_KEY environment variable on server";
-      logError(errMsg, { phone: job.phone, reference: job.reference });
-      pushUiLog({ status: "error", phone: job.phone, reference: job.reference, message: errMsg });
-      continue;
-    }
+      if (!apiKey) {
+        const errMsg = "Missing PAYLOR_API_KEY environment variable on server";
+        logError(errMsg, { phone: job.phone, reference: job.reference });
+        pushUiLog({ status: "error", phone: job.phone, reference: job.reference, message: errMsg });
+        lastDispatchTime = Date.now();
+        continue;
+      }
 
-    const payload = {
-      phone: job.phone,
-      amount: job.amount,
-      reference: job.reference,
-      description: job.description || "Payment request",
-    };
+      const payload = {
+        phone: job.phone,
+        amount: job.amount,
+        reference: job.reference,
+        description: job.description || "Payment request",
+      };
+      if (job.channelId) payload.channelId = job.channelId;
+      if (job.callbackUrl) payload.callbackUrl = job.callbackUrl;
 
-    if (job.channelId) payload.channelId = job.channelId;
-    if (job.callbackUrl) payload.callbackUrl = job.callbackUrl;
+      logInfo(`Sending STK push -> ${job.phone}`, {
+        reference: job.reference,
+        amount: job.amount,
+      });
 
-    logInfo(`Sending STK push -> ${job.phone}`, { reference: job.reference, amount: job.amount });
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 15000);
 
-    try {
-      const res = await fetch(
-        "https://api.paylorke.com/api/v1/merchants/payments/stk-push",
-        {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${apiKey}`,
-            "Content-Type": "application/json",
-            "Idempotency-Key": job.idempotencyKey,
-          },
-          body: JSON.stringify(payload),
+      try {
+        const res = await fetch(
+          "https://api.paylorke.com/api/v1/merchants/payments/stk-push",
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${apiKey}`,
+              "Content-Type": "application/json",
+              "Idempotency-Key": job.idempotencyKey,
+            },
+            body: JSON.stringify(payload),
+            signal: controller.signal,
+          }
+        );
+
+        const rawText = await res.text();
+        let data;
+        try {
+          data = JSON.parse(rawText);
+        } catch {
+          data = { raw: rawText.slice(0, 300) };
         }
-      );
 
-      const data = await res.json().catch(() => ({ raw: "Non-JSON response" }));
-
-      if (!res.ok) {
-        logError(`STK Push FAILED for ${job.phone} (HTTP ${res.status})`, data);
+        if (!res.ok) {
+          logError(`STK Push FAILED for ${job.phone} (HTTP ${res.status})`, data);
+          pushUiLog({
+            status: "error",
+            phone: job.phone,
+            reference: job.reference,
+            message: `HTTP ${res.status}: ${data.message || JSON.stringify(data)}`,
+          });
+        } else {
+          logInfo(`STK Push SENT to ${job.phone} (HTTP ${res.status})`, data);
+          pushUiLog({
+            status: "success",
+            phone: job.phone,
+            reference: job.reference,
+            message: `Sent (HTTP ${res.status}) — Remaining: ${queue.length}`,
+          });
+        }
+      } catch (err) {
+        logError(`Network error sending STK push to ${job.phone}`, err);
         pushUiLog({
           status: "error",
           phone: job.phone,
           reference: job.reference,
-          message: `HTTP ${res.status}: ${data.message || JSON.stringify(data)}`,
+          message: `Network error: ${err.message}`,
         });
-      } else {
-        logInfo(`STK Push SENT to ${job.phone} (HTTP ${res.status})`, data);
-        pushUiLog({
-          status: "success",
-          phone: job.phone,
-          reference: job.reference,
-          message: `Sent (HTTP ${res.status}) — Remaining in queue: ${queue.length}`,
-        });
+      } finally {
+        clearTimeout(timeout);
+        lastDispatchTime = Date.now();
       }
-    } catch (err) {
-      logError(`Network error sending STK push to ${job.phone}`, { error: err.message });
-      pushUiLog({
-        status: "error",
-        phone: job.phone,
-        reference: job.reference,
-        message: `Network error: ${err.message}`,
-      });
     }
+  } finally {
+    isProcessing = false;
+    logInfo("Queue empty — processor idle");
   }
-
-  isProcessing = false;
-  logInfo("Queue empty — processor idle");
 }
 
-// API: Enqueue phone numbers
 app.post("/api/send", (req, res) => {
-  const { phones, amount, referencePrefix, channelId, description, callbackUrl } = req.body;
+  const { phones, amount, referencePrefix, channelId, description, callbackUrl } = req.body || {};
 
   if (!Array.isArray(phones) || phones.length === 0) {
     return res.status(400).json({ error: "Provide at least one phone number." });
+  }
+  if (phones.length > MAX_BATCH_SIZE) {
+    return res.status(400).json({ error: `Batch exceeds max of ${MAX_BATCH_SIZE} numbers.` });
   }
 
   const parsedAmount = Number(amount);
   if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
     return res.status(400).json({ error: "Amount must be a positive number." });
   }
+
+  const validCallback = sanitizeCallbackUrl(callbackUrl);
+  if (callbackUrl && !validCallback) {
+    return res.status(400).json({ error: "callbackUrl must be a valid https:// URL." });
+  }
+
+  const prefix = String(referencePrefix || "ORD")
+    .trim()
+    .replace(/[^A-Za-z0-9_-]/g, "")
+    .slice(0, 12) || "ORD";
 
   const accepted = [];
   const rejected = [];
@@ -160,29 +206,37 @@ app.post("/api/send", (req, res) => {
     if (!normalized) {
       rejected.push(raw);
       logError(`Invalid phone number skipped: "${raw}"`);
-      pushUiLog({ status: "error", phone: raw, reference: "-", message: "Invalid Kenyan phone format" });
+      pushUiLog({
+        status: "error",
+        phone: String(raw),
+        reference: "-",
+        message: "Invalid Kenyan phone format",
+      });
       continue;
     }
 
-    const ref = `${(referencePrefix || "ORD").trim()}-${Date.now().toString().slice(-6)}-${Math.floor(Math.random() * 1000)}`;
-    const job = {
+    const suffix = crypto.randomBytes(3).toString("hex");
+    const ref = `${prefix}-${Date.now().toString().slice(-6)}-${suffix}`;
+
+    queue.push({
       phone: normalized,
       amount: parsedAmount,
       reference: ref,
-      channelId: (channelId || process.env.PAYLOR_CHANNEL_ID || "").trim() || undefined,
-      description: (description || "Checkout payment").trim(),
-      callbackUrl: (callbackUrl || "").trim() || undefined,
+      channelId: String(channelId || process.env.PAYLOR_CHANNEL_ID || "").trim() || undefined,
+      description: String(description || "Checkout payment").trim().slice(0, 120),
+      callbackUrl: validCallback,
       idempotencyKey: crypto.randomUUID(),
-    };
-
-    queue.push(job);
+    });
     accepted.push(normalized);
   }
 
-  logInfo(`Batch queued`, { accepted: accepted.length, rejected: rejected.length, totalQueue: queue.length });
+  logInfo("Batch queued", {
+    accepted: accepted.length,
+    rejected: rejected.length,
+    totalQueue: queue.length,
+  });
 
-  // Kick off background worker (1 req / 3 sec)
-  processQueue();
+  processQueue().catch((err) => logError("Unhandled queue processor failure", err));
 
   res.json({
     queued: accepted.length,
@@ -191,21 +245,31 @@ app.post("/api/send", (req, res) => {
   });
 });
 
-// API: Status polling for the web UI
 app.get("/api/status", (req, res) => {
   res.json({
     isProcessing,
     pendingInQueue: queue.length,
+    rateLimitPerMinute: RATE_LIMIT_MAX_REQUESTS,
     logs: recentLogs,
   });
 });
 
-// Webhook endpoint for Paylor callbacks
 app.post("/api/paylor-callback", (req, res) => {
+  const expectedToken = process.env.PAYLOR_WEBHOOK_SECRET;
+  if (expectedToken) {
+    const provided = req.get("x-webhook-secret") || req.query.token;
+    if (provided !== expectedToken) {
+      logError("Unauthorized Paylor webhook attempt");
+      return res.status(401).json({ error: "Unauthorized" });
+    }
+  }
+
   logInfo("Received Paylor webhook callback", req.body);
   res.status(200).json({ received: true });
 });
 
 app.listen(PORT, () => {
-  logInfo(`Paylor STK Push Bot running on port ${PORT} (Rate limit: 1 req / ${RATE_LIMIT_MS / 1000}s)`);
+  logInfo(
+    `Paylor STK Push Bot running on port ${PORT} (Rate limit: ${RATE_LIMIT_MAX_REQUESTS} req/min, ~${RATE_LIMIT_MS}ms spacing)`
+  );
 });
